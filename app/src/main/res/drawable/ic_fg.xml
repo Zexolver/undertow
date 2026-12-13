@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- surface wave -->
+    <path android:strokeColor="#7FD6E8" android:strokeWidth="5" android:strokeLineCap="round"
+        android:pathData="M30,44 C38,38 46,50 54,44 C62,38 70,50 78,44" />
+    <!-- undercurrent wave -->
+    <path android:strokeColor="#FFFFFF" android:strokeWidth="5" android:strokeLineCap="round"
+        android:pathData="M30,60 C38,54 46,66 54,60 C62,54 70,66 78,60" />
+    <!-- push dot rising -->
+    <path android:fillColor="#FFC857"
+        android:pathData="M54,70 m-5,0 a5,5 0 1,0 10,0 a5,5 0 1,0 -10,0" />
+</vector>

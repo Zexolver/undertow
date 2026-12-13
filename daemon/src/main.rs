@@ -58,7 +58,9 @@ fn parse_args() -> Config {
         forward: String::new(),
         subs: HashMap::new(),
         since: None,
-        auth: std::env::var("UNDERTOW_AUTH").ok().filter(|s| !s.is_empty()),
+        auth: std::env::var("UNDERTOW_AUTH")
+            .ok()
+            .filter(|s| !s.is_empty()),
         allowlist_ms: 20_000,
         stale_s: 150,
         watchdog_min: 15,
@@ -89,7 +91,11 @@ fn parse_args() -> Config {
         usage();
     }
     for t in c.subs.keys() {
-        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        if t.is_empty()
+            || !t
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
             eprintln!("invalid topic {t:?}");
             std::process::exit(2);
         }
@@ -124,8 +130,16 @@ fn forward_pkg(cfg: &Config) -> &str {
 
 fn broadcast(cfg: &Config, extras: &[(&str, &str)]) {
     // 0x10000020 = FLAG_RECEIVER_FOREGROUND | FLAG_INCLUDE_STOPPED_PACKAGES
-    let mut args: Vec<&str> =
-        vec!["activity", "broadcast", "--user", "current", "-f", "0x10000020", "-n", &cfg.forward];
+    let mut args: Vec<&str> = vec![
+        "activity",
+        "broadcast",
+        "--user",
+        "current",
+        "-f",
+        "0x10000020",
+        "-n",
+        &cfg.forward,
+    ];
     for (k, v) in extras {
         args.extend_from_slice(&["--es", k, v]);
     }
@@ -174,7 +188,9 @@ fn handle_line(cfg: &Config, st: &mut State, line: &str) {
         st.seen.pop_front();
     }
     st.since = Some(st.since.unwrap_or(0).max(time));
-    let Some(pkg) = cfg.subs.get(topic) else { return };
+    let Some(pkg) = cfg.subs.get(topic) else {
+        return;
+    };
 
     let msg = v["message"].as_str().unwrap_or("");
     let body_b64 = if v["encoding"].as_str() == Some("base64") {
@@ -189,11 +205,25 @@ fn handle_line(cfg: &Config, st: &mut State, line: &str) {
     allowlist(cfg, pkg);
     allowlist(cfg, forward_pkg(cfg));
     let ts = time.to_string();
-    broadcast(cfg, &[("ev", "msg"), ("t", topic), ("i", id), ("b", &body_b64), ("ts", &ts)]);
+    broadcast(
+        cfg,
+        &[
+            ("ev", "msg"),
+            ("t", topic),
+            ("i", id),
+            ("b", &body_b64),
+            ("ts", &ts),
+        ],
+    );
     log(&format!("delivered {id} -> {pkg}"));
 }
 
-fn session(cfg: &Config, st: &mut State, last_rx: &Arc<AtomicI64>, conn: &http::Killer) -> Result<(), String> {
+fn session(
+    cfg: &Config,
+    st: &mut State,
+    last_rx: &Arc<AtomicI64>,
+    conn: &http::Killer,
+) -> Result<(), String> {
     let mut topics: Vec<&str> = cfg.subs.keys().map(String::as_str).collect();
     topics.sort();
     let mut path = format!("/{}/json", topics.join(","));
@@ -208,7 +238,9 @@ fn session(cfg: &Config, st: &mut State, last_rx: &Arc<AtomicI64>, conn: &http::
     let mut line = String::new();
     loop {
         line.clear();
-        let n = reader.read_line(&mut line).map_err(|e| format!("read: {e}"))?;
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("read: {e}"))?;
         if n == 0 {
             return Err("server closed stream".into());
         }
@@ -219,15 +251,23 @@ fn session(cfg: &Config, st: &mut State, last_rx: &Arc<AtomicI64>, conn: &http::
 
 fn main() {
     let cfg = parse_args();
-    log(&format!("undertowd {} starting, {} topic(s)", env!("CARGO_PKG_VERSION"), cfg.subs.len()));
+    log(&format!(
+        "undertowd {} starting, {} topic(s)",
+        env!("CARGO_PKG_VERSION"),
+        cfg.subs.len()
+    ));
     let last_rx = Arc::new(AtomicI64::new(power::boottime_s()));
     let killer = http::Killer::default();
 
     // Watchdog: catches connections that died while the CPU was suspended
     // (socket read timeouts use a clock that stops during suspend).
     {
-        let (last_rx, killer, stale, period) =
-            (last_rx.clone(), killer.clone(), cfg.stale_s, cfg.watchdog_min.max(1) * 60);
+        let (last_rx, killer, stale, period) = (
+            last_rx.clone(),
+            killer.clone(),
+            cfg.stale_s,
+            cfg.watchdog_min.max(1) * 60,
+        );
         std::thread::spawn(move || {
             let timer = power::Timer::new(period);
             loop {
@@ -240,7 +280,11 @@ fn main() {
         });
     }
 
-    let mut st = State { since: cfg.since, seen: VecDeque::new(), connected_reported: None };
+    let mut st = State {
+        since: cfg.since,
+        seen: VecDeque::new(),
+        connected_reported: None,
+    };
     let mut backoff = 5u64;
     loop {
         let started = power::boottime_s();

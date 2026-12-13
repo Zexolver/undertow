@@ -14,9 +14,13 @@ pub fn unix_now() -> i64 {
 
 /// Seconds since boot, including time spent suspended.
 pub fn boottime_s() -> i64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
-    ts.tv_sec as i64
+    #[allow(clippy::useless_conversion)] // i32 on armv7
+    i64::from(ts.tv_sec)
 }
 
 /// Periodic timer. As root it uses CLOCK_BOOTTIME_ALARM, which wakes the
@@ -35,12 +39,21 @@ impl Timer {
         }
         if fd >= 0 {
             let spec = libc::itimerspec {
-                it_interval: libc::timespec { tv_sec: period_s as _, tv_nsec: 0 },
-                it_value: libc::timespec { tv_sec: period_s as _, tv_nsec: 0 },
+                it_interval: libc::timespec {
+                    tv_sec: period_s as _,
+                    tv_nsec: 0,
+                },
+                it_value: libc::timespec {
+                    tv_sec: period_s as _,
+                    tv_nsec: 0,
+                },
             };
             unsafe { libc::timerfd_settime(fd, 0, &spec, std::ptr::null_mut()) };
         }
-        Timer { fd, period: period_s }
+        Timer {
+            fd,
+            period: period_s,
+        }
     }
 
     pub fn wait(&self) {
@@ -77,5 +90,9 @@ impl Drop for WakeLock {
 }
 
 fn write_sys(path: &str, val: &str) -> bool {
-    OpenOptions::new().write(true).open(path).and_then(|mut f| f.write_all(val.as_bytes())).is_ok()
+    OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(val.as_bytes()))
+        .is_ok()
 }

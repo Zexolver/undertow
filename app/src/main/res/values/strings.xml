@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Undertow</string>
+    <string name="tagline">Libre UnifiedPush distributor. One privileged ntfy connection serves every app, so neither Undertow nor your apps need to stay running.</string>
+</resources>

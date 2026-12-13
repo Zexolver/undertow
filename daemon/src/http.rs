@@ -26,8 +26,13 @@ fn tls_config() -> Arc<rustls::ClientConfig> {
     CFG.get_or_init(|| {
         let mut roots = rustls::RootCertStore::empty();
         // Prefer the device trust store so user-disabled CAs stay disabled.
-        for dir in ["/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"] {
-            let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        for dir in [
+            "/apex/com.android.conscrypt/cacerts",
+            "/system/etc/security/cacerts",
+        ] {
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                continue;
+            };
             for e in rd.flatten() {
                 if let Ok(data) = std::fs::read(e.path()) {
                     for der in pem_certs(&data) {
@@ -64,8 +69,13 @@ fn pem_certs(data: &[u8]) -> Vec<Vec<u8>> {
     let mut rest = &text[..];
     while let Some(start) = rest.find("-----BEGIN CERTIFICATE-----") {
         let after = &rest[start + 27..];
-        let Some(end) = after.find("-----END CERTIFICATE-----") else { break };
-        let b64: String = after[..end].chars().filter(|c| !c.is_whitespace()).collect();
+        let Some(end) = after.find("-----END CERTIFICATE-----") else {
+            break;
+        };
+        let b64: String = after[..end]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
         if let Ok(der) = base64::engine::general_purpose::STANDARD.decode(b64) {
             out.push(der);
         }
@@ -98,7 +108,10 @@ fn parse_url(url: &str) -> Result<(Url, String), String> {
         }
         _ => (authority.to_string(), if tls { 443 } else { 80 }),
     };
-    let host = host.trim_start_matches('[').trim_end_matches(']').to_string();
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
     Ok((Url { tls, host, port }, path))
 }
 
@@ -106,7 +119,12 @@ trait Stream: Read + Write + Send {}
 impl<T: Read + Write + Send> Stream for T {}
 
 /// Open `url` and return a line reader over the (de-chunked) response body.
-pub fn get_stream(url: &str, auth: Option<&str>, read_timeout_s: u64, killer: &Killer) -> Result<Box<dyn BufRead + Send>, String> {
+pub fn get_stream(
+    url: &str,
+    auth: Option<&str>,
+    read_timeout_s: u64,
+    killer: &Killer,
+) -> Result<Box<dyn BufRead + Send>, String> {
     let (u, path) = parse_url(url)?;
     let addrs: Vec<_> = (u.host.as_str(), u.port)
         .to_socket_addrs()
@@ -124,14 +142,17 @@ pub fn get_stream(url: &str, auth: Option<&str>, read_timeout_s: u64, killer: &K
         }
     }
     let sock = sock.ok_or(last_err)?;
-    sock.set_read_timeout(Some(Duration::from_secs(read_timeout_s))).ok();
+    sock.set_read_timeout(Some(Duration::from_secs(read_timeout_s)))
+        .ok();
     sock.set_nodelay(true).ok();
     set_keepalive(&sock);
     killer.set(sock.try_clone().ok());
 
     let mut stream: Box<dyn Stream> = if u.tls {
-        let name = rustls::pki_types::ServerName::try_from(u.host.clone()).map_err(|e| format!("server name: {e}"))?;
-        let conn = rustls::ClientConnection::new(tls_config(), name).map_err(|e| format!("tls: {e}"))?;
+        let name = rustls::pki_types::ServerName::try_from(u.host.clone())
+            .map_err(|e| format!("server name: {e}"))?;
+        let conn =
+            rustls::ClientConnection::new(tls_config(), name).map_err(|e| format!("tls: {e}"))?;
         Box::new(rustls::StreamOwned::new(conn, sock))
     } else {
         Box::new(sock)
@@ -150,33 +171,52 @@ pub fn get_stream(url: &str, auth: Option<&str>, read_timeout_s: u64, killer: &K
         req.push_str(&format!("Authorization: {a}\r\n"));
     }
     req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).map_err(|e| format!("send: {e}"))?;
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("send: {e}"))?;
     stream.flush().ok();
 
     let mut r = BufReader::new(stream);
     let mut line = String::new();
-    r.read_line(&mut line).map_err(|e| format!("read status: {e}"))?;
-    let code: u16 = line.split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or("bad status line")?;
+    r.read_line(&mut line)
+        .map_err(|e| format!("read status: {e}"))?;
+    let code: u16 = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .ok_or("bad status line")?;
     let mut chunked = false;
     loop {
         line.clear();
-        if r.read_line(&mut line).map_err(|e| format!("read headers: {e}"))? == 0 {
+        if r.read_line(&mut line)
+            .map_err(|e| format!("read headers: {e}"))?
+            == 0
+        {
             return Err("eof in headers".into());
         }
         let l = line.trim_end();
         if l.is_empty() {
             break;
         }
-        if let Some((k, v)) = l.split_once(':') {
-            if k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked") {
+        if let Some((k, v)) = l.split_once(':')
+            && k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
                 chunked = true;
             }
-        }
     }
     if code != 200 {
         return Err(format!("http {code}"));
     }
-    Ok(if chunked { Box::new(BufReader::new(Chunked { inner: r, left: 0, done: false })) } else { Box::new(r) })
+    Ok(if chunked {
+        Box::new(BufReader::new(Chunked {
+            inner: r,
+            left: 0,
+            done: false,
+        }))
+    } else {
+        Box::new(r)
+    })
 }
 
 /// Kernel TCP keepalive so a dead path is noticed even if the server is silent.
@@ -189,10 +229,34 @@ fn set_keepalive(s: &TcpStream) {
     let cnt: libc::c_int = 3;
     let sz = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
     unsafe {
-        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, &on as *const _ as *const _, sz);
-        libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, &idle as *const _ as *const _, sz);
-        libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, &intvl as *const _ as *const _, sz);
-        libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, &cnt as *const _ as *const _, sz);
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            &on as *const _ as *const _,
+            sz,
+        );
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPIDLE,
+            &idle as *const _ as *const _,
+            sz,
+        );
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPINTVL,
+            &intvl as *const _ as *const _,
+            sz,
+        );
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPCNT,
+            &cnt as *const _ as *const _,
+            sz,
+        );
     }
 }
 
@@ -220,7 +284,8 @@ impl<R: BufRead> Read for Chunked<R> {
                 }
             }
             let hex = line.trim().split(';').next().unwrap_or("");
-            self.left = usize::from_str_radix(hex, 16).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))?;
+            self.left = usize::from_str_radix(hex, 16)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))?;
             if self.left == 0 {
                 self.done = true;
                 return Ok(0);
@@ -243,7 +308,11 @@ mod tests {
     #[test]
     fn chunked_decoding() {
         let raw = b"5\r\nhello\r\n7\r\n world\n\r\n0\r\n\r\n";
-        let mut c = Chunked { inner: &raw[..], left: 0, done: false };
+        let mut c = Chunked {
+            inner: &raw[..],
+            left: 0,
+            done: false,
+        };
         let mut s = String::new();
         c.read_to_string(&mut s).unwrap();
         assert_eq!(s, "hello world\n");
