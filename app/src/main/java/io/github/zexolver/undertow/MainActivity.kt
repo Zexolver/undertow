@@ -149,7 +149,7 @@ class MainActivity : Activity() {
         if (st.transport != oldTransport || st.server != oldServer) {
             // Every endpoint changes: give each registration a new identity.
             st.uaid = ""
-            st.since = 0
+            st.sinceId = ""
             val regs = st.regs()
             regs.forEach { val (id, ep) = st.newIdentity(); it.id = id; it.endpoint = ep }
             st.saveRegs(regs)

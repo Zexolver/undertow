@@ -8,79 +8,109 @@ to receive push notifications.
 gCompat-UP gets its efficiency from Play Services, which holds one push
 connection with system privileges. Undertow does the same job with libre parts:
 
-| | gCompat-UP | ntfy app / most distributors | **Undertow** |
+| | gCompat-UP | Typical distributor (ntfy app, Sunup, …) | **Undertow** |
 |---|---|---|---|
-| Transport | Google FCM | ntfy / own server | ntfy (ntfy.sh or self-hosted) |
-| Libre network | ✗ | ✓ | ✓ |
-| Distributor app must stay alive | no (Play Services does it) | yes, foreground service | **no** |
-| Doze exemption needed | — | yes (user dialog) | **no** (daemon uid < 10000) |
-| Can wake background-restricted apps | yes (FCM high priority) | no | **yes** (temp allowlist) |
+| Push service | Google FCM | ntfy / Mozilla push | **Mozilla push** or **ntfy** (ntfy.sh / self-hosted) |
+| Libre | ✗ | ✓ | ✓ |
+| Distributor app must stay alive | no (Play Services does it) | yes, foreground service | **no**, not even a notification |
+| Doze exemption prompt | — | yes | **no** (daemon uid < 10000) |
+| Can wake background-restricted / force-stopped apps | yes | no | **yes** |
 
 ## How it works
 
 ```
- ntfy server ──one TLS stream (all topics)──▶ undertowd   (shell uid via Shizuku, or root)
-                                               │  cmd deviceidle tempwhitelist <app>
-                                               │  cmd activity broadcast → Undertow
-                                               ▼
-                         Undertow receiver (wakes for ~ms) ──UnifiedPush MESSAGE──▶ app
+ push service ──one TLS connection, all apps──▶ undertowd   (shell uid via Shizuku, or root)
+                                                 │  cmd deviceidle tempwhitelist <app>
+                                                 │  cmd activity broadcast → Undertow
+                                                 ▼
+                           Undertow receiver (wakes for ~ms) ──UnifiedPush MESSAGE──▶ app
 ```
 
-* **`undertowd`** is a small Rust binary (rustls, no OpenSSL), about 1 MB,
-  shipped inside the APK. Undertow starts it through whatever
-  Shizuku-compatible server is present (Shizuku, Shizuku+, Shizuku Next,
-  Porter, Stellar, Sui, …) or through `su`. Only the generic Shizuku binder
-  protocol and its UserService API are used. No manager package is
-  hardcoded.
+* **`undertowd`** is a small Rust daemon (about 1 MB, about 4.5 MB RSS on the
+  device, rustls). Undertow starts it through whatever Shizuku-compatible
+  server is present (Shizuku, Shizuku+, Shizuku Next, Porter, Stellar, Sui, …)
+  or through `su`. Only the generic Shizuku binder protocol and its
+  UserService API are used; no manager package is hardcoded.
 * It runs as uid 2000 (shell) or 0 (root). Doze's network firewall and the
-  cached-app freezer only apply to app uids (≥ 10000), so the single
-  connection survives deep sleep without a foreground service or a
-  battery-optimisation exemption.
-* All registered apps share **one** ntfy JSON stream. It reconnects with
-  `since=` so messages that arrive while offline are fetched afterwards.
+  cached-app freezer only apply to app uids (≥ 10000), so the connection
+  survives deep sleep without a foreground service.
+* **One thread, one `poll()` loop, no timers of its own.** It waits on:
+  * the push socket;
+  * an rtnetlink socket, so it **reconnects the moment the network changes**
+    instead of waiting for a timeout;
+  * a staleness timer. As root this is a `CLOCK_BOOTTIME_ALARM` that can wake
+    the device, re-armed on every packet so it only fires if the stream really
+    went quiet;
+  * a secret-authenticated loopback control socket for the app.
 * When a push arrives, the daemon temp-allowlists the target app (as Play
   Services does for high-priority FCM). It then sends one explicit broadcast to
   Undertow, which hands the still-encrypted payload to the app as a UnifiedPush
-  `MESSAGE`. No process stays awake afterwards.
+  `MESSAGE`.
 * **Wake only on push** (per app, optional) background-restricts an app
-  (`RUN_ANY_IN_BACKGROUND ignore` + the *restricted* standby bucket). The app
-  stops running its own polling and sync in the background and is woken only by
-  its push messages. This is where most of the battery saving comes from for
-  chatty apps.
-* As root, the daemon also uses a wake-up `CLOCK_BOOTTIME_ALARM` watchdog
-  (default every 15 min) and kernel wakelocks while forwarding. Under Shizuku
-  (shell uid) neither is permitted, so stale connections are only noticed when
-  the device wakes for another reason. Messages are never lost, because ntfy
-  keeps them and the daemon resumes with `since=`.
+  (`RUN_ANY_IN_BACKGROUND ignore` + the *restricted* standby bucket). Its own
+  polling and syncing stop, and it is woken only by its push messages.
 
-The app itself has **no INTERNET permission**. Only the daemon talks to the
-network. The daemon → app channel is protected by `android.permission.DUMP`,
-which only shell, root and the system hold, so other apps cannot inject fake
-pushes.
+### Push services
+
+* **Mozilla push (default).** The libre autopush service behind Firefox, also
+  used by the Sunup distributor. It is WebSocket based and sends no
+  application-level keepalives, so the radio wakes far less often than with
+  ntfy.sh's 45 s keepalive. Messages sent while the phone is offline are
+  stored by the server and delivered on reconnect.
+* **ntfy:** ntfy.sh or your own server (optionally with an `Authorization`
+  header). Reconnects resume after the last message ID, so nothing is lost or
+  delivered twice.
+
+### Root vs Shizuku
+
+Both modes get the same delivery path, network monitor and restriction
+features. Root additionally gets:
+
+* the wake-up alarm watchdog;
+* kernel wakelocks held only while handling a packet. They auto-expire, and
+  the emulator tests check that they are released.
+
+In Shizuku (shell) mode the daemon cannot set wake-up alarms. A Doze-friendly
+inexact app alarm (about every 30 min) pokes it over loopback instead, and
+restarts it if it died. As root that alarm is only a rare health check.
+
+If the Shizuku-compatible server restarts (e.g. Wireless Debugging toggled),
+Undertow notices when the server hands it a new binder and restarts the daemon
+immediately.
+
+## Tested
+
+On an Android 15 emulator, using the real Shizuku server (started via adb, so
+the daemon runs as uid 2000), root via `adb root`, and the official
+UnifiedPush example app:
+
+* registration and endpoint delivery, for both Mozilla push and ntfy, and
+  switching between them;
+* real RFC 8291 WebPush messages delivered with Undertow **force-stopped**;
+* delivery in **deep Doze** with the target app force-stopped and
+  background-restricted ("Wake only on push"), in both shell and root mode;
+* reconnect within about 2 s of the network coming back, triggered by
+  netlink;
+* daemon auto-start when the Shizuku server comes up while Undertow is not
+  running;
+* offline messages delivered on reconnect; no duplicates after restarts.
 
 ## Setup
 
 1. Install a Shizuku-compatible server and start it (preferably with autostart
    on boot), **or** have root.
-2. Open Undertow → choose *Shizuku-compatible* (and grant permission) or *Root*.
-3. Keep `https://ntfy.sh` or enter your own ntfy server, optionally with an
-   `Authorization` header value (`Bearer tk_…`). Turn on *Run push daemon* →
-   *Save & apply*.
+2. Open Undertow and choose *Shizuku-compatible* (then tap *Grant Shizuku*)
+   or *Root*.
+3. Pick a push service (Mozilla push is the default), turn on *Run push
+   daemon* and tap *Save & apply*.
 4. In each UnifiedPush app (Tusky, Element/SchildiChat, FluffyChat, Fedilab,
    Molly, …) choose Undertow as the distributor.
 5. Optionally turn on *Wake only on push* for those apps.
 
-After a reboot the daemon is restarted automatically. With root this happens
-at boot. With Shizuku it happens as soon as the server starts and hands
-Undertow its binder.
-
-### Battery notes
-
-* ntfy.sh sends a keepalive every 45 s. On a self-hosted server you can raise
-  `keepalive-interval` (and start undertowd with a matching `--stale-s`) for
-  fewer radio wake-ups.
-* Topics follow ntfy's UnifiedPush format (`up` + 12 random characters). This
-  is required for ntfy.sh's subscriber-based rate limiting.
+The app needs the INTERNET permission only for the loopback control socket
+(127.0.0.1). All push traffic is handled by the daemon. The daemon → app
+channel is protected by `android.permission.DUMP`, which only shell, root and
+the system hold, so other apps cannot inject fake pushes.
 
 ## Install with Obtainium
 
@@ -91,24 +121,21 @@ Add `https://github.com/Zexolver/undertow` and enable **Include prereleases**.
 Needs Rust with the Android targets, `cargo-ndk`, the Android SDK/NDK and JDK 17+.
 
 ```sh
-./build-daemon.sh            # cross-compiles undertowd into app/src/main/jniLibs
-./gradlew assembleDebug
+./gradlew assembleDebug      # also cross-compiles undertowd (preBuild hook)
 ```
 
 `./release.sh` builds a signed APK and publishes a GitHub pre-release.
 Signing reads `keystore.properties`, which is kept out of git.
 
-Test the daemon on a desktop against a real server (`--dry-run` prints the
-`cmd` calls instead of running them):
+Desktop test against the real services (`--dry-run` prints the `cmd` calls
+instead of running them; `--verbose` logs pings):
 
 ```sh
-cd daemon && cargo run -- --server https://ntfy.sh --forward x/.R --sub upABCDEFGHIJKL=com.example --dry-run
+cd daemon && UNDERTOW_SECRET=0123456789abcdef cargo run -- --forward x/.R --dry-run --verbose
 ```
 
-## Status
-
-Early test builds. The daemon has been verified end-to-end against ntfy.sh on
-a desktop. The Android side is waiting for on-device testing.
+`tools/ui.py` (adb UI driver) and `tools/webpush_send.py` (RFC 8291 sender)
+are what the emulator tests use.
 
 ## Licence
 

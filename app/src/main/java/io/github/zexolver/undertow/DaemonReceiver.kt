@@ -24,9 +24,7 @@ class DaemonReceiver : BroadcastReceiver() {
                 // 100-byte limit, and acks are handled daemon-side anyway.
                 Up.send(ctx, reg.pkg, Up.MESSAGE, reg.token) { putExtra("bytesMessage", body) }
                 st.update({ it.id == id }) { it.count++ }
-                if (st.transport == Transport.NTFY) {
-                    intent.getStringExtra("ts")?.toLongOrNull()?.let { if (it > st.since) st.since = it }
-                }
+                if (st.transport == Transport.NTFY) intent.getStringExtra("i")?.let { st.sinceId = it }
             }
             "ep" -> {
                 val id = intent.getStringExtra("c") ?: return

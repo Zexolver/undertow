@@ -89,10 +89,10 @@ class Store private constructor(private val ctx: Context) {
         get() = p.getBoolean("enabled", false)
         set(v) = p.edit().putBoolean("enabled", v).apply()
 
-    /** ntfy: unix time of newest delivered message, so restarts resume from it. */
-    var since: Long
-        get() = p.getLong("since", 0)
-        set(v) = p.edit().putLong("since", v).apply()
+    /** ntfy: id of the newest delivered message; restarts resume after it. */
+    var sinceId: String
+        get() = p.getString("sinceId", "")!!
+        set(v) = p.edit().putString("sinceId", v).apply()
 
     /** autopush user-agent id; losing it means re-registering every channel. */
     var uaid: String

@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use transport::{Autopush, Chan, Chans, Event, Ntfy, Transport};
 
 const AUTOPUSH_DEFAULT: &str = "wss://push.services.mozilla.com/";
+const AUTOPUSH_STALE_S: i64 = 330;
 
 struct Config {
     forward: String,
@@ -42,7 +43,7 @@ struct Config {
 fn usage() -> ! {
     eprintln!(
         "usage: undertowd --forward PKG/CLS [--transport autopush|ntfy] [--server URL]\n\
-         \t[--chan ID,PKG[,VAPID[,new]]]... [--uaid UAID] [--since UNIX] [--stale-s N]\n\
+         \t[--chan ID,PKG[,VAPID[,new]]]... [--uaid UAID] [--since MSGID] [--stale-s N]\n\
          \t[--allowlist-ms N] [--ctl-port N] [--cmd PATH] [--dry-run]\n\
          env: UNDERTOW_SECRET (control socket), UNDERTOW_AUTH (ntfy Authorization)"
     );
@@ -424,7 +425,7 @@ fn main() {
     let mut chans = Chans::new();
     let mut uaid = None;
     let mut since = None;
-    let mut stale_s = 150i64;
+    let mut stale_s: Option<i64> = None;
     let mut allowlist_ms = 20_000u64;
     let mut cmd = "/system/bin/cmd".to_string();
     let mut dry_run = false;
@@ -451,8 +452,8 @@ fn main() {
                 chans.insert(id, Chan { pkg, vapid, needs_reg });
             }
             "--uaid" => uaid = Some(val()).filter(|s| !s.is_empty()),
-            "--since" => since = val().parse().ok(),
-            "--stale-s" => stale_s = val().parse().unwrap_or_else(|_| usage()),
+            "--since" => since = Some(val()).filter(|s| valid_id(s)),
+            "--stale-s" => stale_s = Some(val().parse().unwrap_or_else(|_| usage())),
             "--allowlist-ms" => allowlist_ms = val().parse().unwrap_or_else(|_| usage()),
             "--cmd" => cmd = val(),
             "--dry-run" => dry_run = true,
@@ -465,12 +466,16 @@ fn main() {
         usage();
     }
     let tr = match transport.as_str() {
-        "autopush" => Transport::Autopush(Autopush::new(server.unwrap_or_else(|| AUTOPUSH_DEFAULT.into()), uaid)),
+        "autopush" => Transport::Autopush(Autopush::new(
+            server.unwrap_or_else(|| AUTOPUSH_DEFAULT.into()),
+            uaid,
+            stale_s.unwrap_or(AUTOPUSH_STALE_S),
+        )),
         "ntfy" => Transport::Ntfy(Ntfy::new(
             server.unwrap_or_else(|| "https://ntfy.sh".into()).trim_end_matches('/').to_string(),
             std::env::var("UNDERTOW_AUTH").ok().filter(|s| !s.is_empty()),
             since,
-            stale_s,
+            stale_s.unwrap_or(150),
         )),
         _ => usage(),
     };

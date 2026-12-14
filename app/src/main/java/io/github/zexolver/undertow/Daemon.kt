@@ -81,7 +81,7 @@ object Daemon {
         sb.append(" --ctl-port ${basePort(st)}")
         when (st.transport) {
             Transport.AUTOPUSH -> if (st.uaid.isNotEmpty()) sb.append(" --uaid ${q(st.uaid)}")
-            Transport.NTFY -> if (st.since > 0) sb.append(" --since ${st.since}")
+            Transport.NTFY -> if (st.sinceId.isNotEmpty()) sb.append(" --since ${q(st.sinceId)}")
         }
         for (r in regs) {
             val isNew = st.transport == Transport.AUTOPUSH && r.endpoint == null

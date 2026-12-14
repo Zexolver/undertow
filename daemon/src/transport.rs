@@ -35,8 +35,7 @@ impl Transport {
     pub fn stale_s(&self) -> i64 {
         match self {
             Transport::Ntfy(n) => n.stale_s,
-            // autopush pings every 300 s (autoconnect default)
-            Transport::Autopush(_) => 330,
+            Transport::Autopush(a) => a.stale_s,
         }
     }
 }
@@ -46,7 +45,9 @@ impl Transport {
 pub struct Ntfy {
     pub server: String,
     pub auth: Option<String>,
-    pub since: Option<i64>,
+    /// Last delivered message id; ntfy's since=<id> is exclusive, so a
+    /// reconnect or restart never re-delivers (since=<time> would).
+    pub since: Option<String>,
     pub stale_s: i64,
     seen: VecDeque<String>,
     chunked: bool,
@@ -55,7 +56,7 @@ pub struct Ntfy {
 }
 
 impl Ntfy {
-    pub fn new(server: String, auth: Option<String>, since: Option<i64>, stale_s: i64) -> Ntfy {
+    pub fn new(server: String, auth: Option<String>, since: Option<String>, stale_s: i64) -> Ntfy {
         Ntfy { server, auth, since, stale_s, seen: VecDeque::new(), chunked: false, chunk_left: 0, body: Vec::new() }
     }
 
@@ -65,7 +66,7 @@ impl Ntfy {
         }
         let topics: Vec<&str> = chans.keys().map(String::as_str).collect();
         let mut path = format!("/{}/json", topics.join(","));
-        if let Some(s) = self.since {
+        if let Some(s) = &self.since {
             path.push_str(&format!("?since={s}"));
         }
         let u = parse_url(&format!("{}{}", self.server, path))?;
@@ -142,7 +143,7 @@ impl Ntfy {
             self.seen.pop_front();
         }
         let ts = v["time"].as_i64().unwrap_or(0);
-        self.since = Some(self.since.unwrap_or(0).max(ts));
+        self.since = Some(id.to_string());
         if !chans.contains_key(topic) {
             return;
         }
@@ -163,14 +164,15 @@ impl Ntfy {
 pub struct Autopush {
     pub server: String,
     pub uaid: Option<String>,
+    pub stale_s: i64,
     hello_done: bool,
     frag: Vec<u8>,
     frag_op: u8,
 }
 
 impl Autopush {
-    pub fn new(server: String, uaid: Option<String>) -> Autopush {
-        Autopush { server, uaid, hello_done: false, frag: Vec::new(), frag_op: 0 }
+    pub fn new(server: String, uaid: Option<String>, stale_s: i64) -> Autopush {
+        Autopush { server, uaid, stale_s, hello_done: false, frag: Vec::new(), frag_op: 0 }
     }
 
     pub fn open(&mut self) -> Result<Conn, String> {
@@ -224,7 +226,11 @@ impl Autopush {
                     }
                     send_frame(c, 0xA, &payload)? // pong
                 }
-                0xA => {}
+                0xA => {
+                    if crate::verbose() {
+                        crate::log("ws pong from server");
+                    }
+                }
                 0x8 => {
                     let _ = send_frame(c, 0x8, &payload);
                     let code = if payload.len() >= 2 { u16::from_be_bytes([payload[0], payload[1]]) } else { 0 };
@@ -251,6 +257,9 @@ impl Autopush {
     }
 
     fn message(&mut self, c: &mut Conn, text: &str, chans: &mut Chans, out: &mut Vec<Event>) -> Result<(), String> {
+        if crate::verbose() {
+            crate::log(&format!("ws text: {}", text.chars().take(120).collect::<String>()));
+        }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else { return Ok(()) };
         match v["messageType"].as_str().unwrap_or("") {
             "hello" => {
