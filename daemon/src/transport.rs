@@ -212,6 +212,11 @@ impl Autopush {
         send_text(c, &serde_json::json!({"messageType": "unregister", "channelID": id}).to_string())
     }
 
+    /// Liveness probe: a WebSocket ping; the server answers with a pong.
+    pub fn ping(&self, c: &mut Conn) -> Result<(), String> {
+        send_frame(c, 0x9, b"u")
+    }
+
     pub fn ack(&self, c: &mut Conn, chan: &str, version: &str) -> Result<(), String> {
         let m = serde_json::json!({"messageType": "ack", "updates": [{"channelID": chan, "version": version, "code": 100}]});
         send_text(c, &m.to_string())

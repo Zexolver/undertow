@@ -30,7 +30,11 @@ use std::time::{Duration, Instant};
 use transport::{Autopush, Chan, Chans, Event, Ntfy, Transport};
 
 const AUTOPUSH_DEFAULT: &str = "wss://push.services.mozilla.com/";
-const AUTOPUSH_STALE_S: i64 = 330;
+/// Mozilla pings an idle connection only once (after 300 s), so after this
+/// much silence we send our own ping rather than assume the link is dead.
+const AUTOPUSH_STALE_S: i64 = 900;
+/// How long a liveness probe may go unanswered before we reconnect.
+const PROBE_WAIT_S: i64 = 15;
 
 struct Config {
     forward: String,
@@ -74,6 +78,8 @@ struct Daemon {
     tr: Transport,
     conn: Option<net::Conn>,
     last_rx: i64,
+    /// When a liveness probe was sent and not yet answered.
+    probe_sent: Option<i64>,
     connected_at: i64,
     started: i64,
     retry_at: Option<Instant>,
@@ -130,6 +136,7 @@ impl Daemon {
                 self.conn = Some(c);
                 self.last_rx = sys::boottime_s();
                 self.connected_at = self.last_rx;
+                self.probe_sent = None;
                 self.retry_at = None;
                 self.last_err.clear();
                 self.timer.arm_in(self.tr.stale_s());
@@ -264,10 +271,11 @@ impl Daemon {
         match req["op"].as_str().unwrap_or("") {
             "status" => self.status_json(),
             "tick" => {
-                // Watchdog poke from the app's Doze-friendly alarm (shell mode).
-                let stale = sys::boottime_s() - self.last_rx > self.tr.stale_s();
-                if self.conn.is_some() && stale {
-                    self.disconnect("stale (tick)", true);
+                // Watchdog poke from the app's Doze-friendly alarm (shell mode,
+                // where we cannot set wake-up alarms ourselves). The app holds a
+                // wakelock while we answer, so verify the link synchronously.
+                if self.conn.is_some() && sys::boottime_s() - self.last_rx >= self.tr.stale_s() {
+                    self.probe_sync();
                 }
                 if self.conn.is_none() {
                     self.backoff = 2;
@@ -323,6 +331,63 @@ impl Daemon {
             }
             _ => serde_json::json!({"ok": false, "error": "unknown op"}),
         }
+    }
+
+    /// Watchdog timer fired: probe a quiet connection, or give up on one that
+    /// did not answer its probe.
+    fn check_liveness(&mut self) {
+        if self.conn.is_none() {
+            return;
+        }
+        let now = sys::boottime_s();
+        if let Some(sent) = self.probe_sent {
+            if now - sent >= PROBE_WAIT_S {
+                self.disconnect("no answer to liveness probe", true);
+            } else {
+                self.timer.arm_in(PROBE_WAIT_S - (now - sent));
+            }
+            return;
+        }
+        let quiet = now - self.last_rx;
+        if quiet < self.tr.stale_s() {
+            self.timer.arm_in(self.tr.stale_s() - quiet);
+            return;
+        }
+        match (&self.tr, self.conn.as_mut()) {
+            (Transport::Autopush(a), Some(c)) => {
+                if let Err(e) = a.ping(c) {
+                    return self.disconnect(&e, true);
+                }
+                if verbose() {
+                    log("liveness probe sent");
+                }
+                self.probe_sent = Some(now);
+                self.timer.arm_in(PROBE_WAIT_S);
+            }
+            // ntfy streams can't be pinged; its server keepalives stopped.
+            _ => self.disconnect("stream stale", true),
+        }
+    }
+
+    /// Blocking variant used by the app's tick: probe and wait for any reply.
+    fn probe_sync(&mut self) {
+        let Some(c) = self.conn.as_mut() else { return };
+        let ok = match &self.tr {
+            Transport::Autopush(a) => a.ping(c).is_ok(),
+            Transport::Ntfy(_) => false,
+        };
+        if ok {
+            let mut pfd = libc::pollfd { fd: c.fd(), events: libc::POLLIN, revents: 0 };
+            let n = unsafe { libc::poll(&mut pfd, 1, (PROBE_WAIT_S * 1000) as i32) };
+            if n == 1 && matches!(c.fill(), Ok(true)) {
+                self.last_rx = sys::boottime_s();
+                self.probe_sent = None;
+                self.timer.arm_in(self.tr.stale_s());
+                self.pump();
+                return;
+            }
+        }
+        self.disconnect("no answer to liveness probe (tick)", true);
     }
 
     /// Coalesce bursts of add/del (apps often register several tokens at once).
@@ -386,6 +451,7 @@ impl Daemon {
                 match r {
                     Ok(true) => {
                         self.last_rx = sys::boottime_s();
+                        self.probe_sent = None;
                         self.timer.arm_in(self.tr.stale_s());
                         self.pump();
                     }
@@ -396,11 +462,7 @@ impl Daemon {
             }
             if fds[1].revents != 0 {
                 self.timer.drain();
-                if self.conn.is_some() && sys::boottime_s() - self.last_rx >= self.tr.stale_s() {
-                    self.disconnect("stale (watchdog)", true);
-                } else if self.conn.is_some() {
-                    self.timer.arm_in(self.tr.stale_s() - (sys::boottime_s() - self.last_rx));
-                }
+                self.check_liveness();
             }
             if fds[2].revents != 0 {
                 self.on_network_change();
@@ -509,6 +571,7 @@ fn main() {
         tr,
         conn: None,
         last_rx: now,
+        probe_sent: None,
         connected_at: 0,
         started: now,
         retry_at: Some(Instant::now()),
