@@ -39,8 +39,8 @@ connection with system privileges. Undertow does the same job with libre parts:
   * an rtnetlink socket, so it **reconnects the moment the network changes**
     instead of waiting for a timeout;
   * a staleness timer. As root this is a `CLOCK_BOOTTIME_ALARM` that can wake
-    the device, re-armed on every packet so it only fires if the stream really
-    went quiet;
+    the device, re-armed on every packet so it only fires after real silence.
+    It then probes the link (WebSocket ping) instead of blindly reconnecting;
   * a secret-authenticated loopback control socket for the app.
 * When a push arrives, the daemon temp-allowlists the target app (as Play
   Services does for high-priority FCM). It then sends one explicit broadcast to
@@ -53,8 +53,11 @@ connection with system privileges. Undertow does the same job with libre parts:
 ### Push services
 
 * **Mozilla push (default).** The libre autopush service behind Firefox, also
-  used by the Sunup distributor. It is WebSocket based and sends no
-  application-level keepalives, so the radio wakes far less often than with
+  used by the Sunup distributor. Measured behaviour: it pings an idle
+  connection once, after 300 s, and then stays silent. Undertow therefore
+  treats silence as normal. After 15 minutes without traffic it sends one tiny
+  WebSocket ping, and it reconnects only if that goes unanswered for 15 s. On
+  an idle phone that is about 4 small exchanges per hour, compared with 80 for
   ntfy.sh's 45 s keepalive. Messages sent while the phone is offline are
   stored by the server and delivered on reconnect.
 * **ntfy:** ntfy.sh or your own server (optionally with an `Authorization`
