@@ -7,7 +7,7 @@ cd "$(dirname "$0")"
 ver=$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' app/build.gradle.kts)
 tag="v$ver"
 [ -f keystore.properties ] || { echo "keystore.properties missing" >&2; exit 1; }
-./build-daemon.sh
+# (daemon is built by the Gradle preBuild hook)
 ./gradlew --no-daemon -q clean assembleRelease
 mkdir -p dist
 apk="dist/undertow-$ver.apk"

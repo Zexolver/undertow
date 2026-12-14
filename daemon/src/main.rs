@@ -1,308 +1,531 @@
 //! undertowd — the privileged half of Undertow.
 //!
-//! Runs as shell (uid 2000, started through any Shizuku-compatible server) or
-//! as root. Because its uid is below 10000 it is not caught by Doze's network
-//! firewall or by the cached-app freezer, so the Undertow app itself never has
-//! to stay alive. It keeps ONE ntfy JSON stream open for every registered
-//! UnifiedPush topic and, when a message arrives:
-//!   1. temp-allowlists the target app (what Play Services does for FCM),
-//!   2. wakes Undertow's receiver with a single explicit broadcast, which hands
-//!      the encrypted payload to the target app as a UnifiedPush MESSAGE.
+//! Runs as shell (uid 2000, via any Shizuku-compatible server) or root. Its
+//! uid is below 10000, so Doze's network firewall and the cached-app freezer
+//! don't apply: the Undertow app never needs to stay alive.
 //!
-//! The daemon is stateless: the app restarts it with a new argument list
-//! whenever the set of registrations changes.
+//! One thread, one poll() loop, no periodic wake-ups of its own:
+//!   * push socket   — Mozilla autopush (WebSocket) or ntfy (JSON stream)
+//!   * netlink       — reconnect immediately when the network changes
+//!   * timerfd       — staleness watchdog; as root a wake-up alarm that is
+//!     re-armed on every packet, so it only fires if the
+//!     stream has really gone quiet
+//!   * control socket — 127.0.0.1, secret-authenticated, used by the app
+//!
+//! On a push: temp-allowlist the target app (as Play Services does for FCM),
+//! then one explicit broadcast to Undertow, which hands the encrypted payload
+//! to the app as a UnifiedPush MESSAGE.
 
-mod http;
-mod power;
+mod net;
+mod sys;
+mod transport;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use std::collections::{HashMap, VecDeque};
-use std::io::BufRead;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::process::Command;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use transport::{Autopush, Chan, Chans, Event, Ntfy, Transport};
 
-#[derive(Clone)]
-pub struct Config {
-    server: String,
-    /// "pkg/.Receiver" component that receives forwarded messages.
+const AUTOPUSH_DEFAULT: &str = "wss://push.services.mozilla.com/";
+
+struct Config {
     forward: String,
-    /// topic -> target package
-    subs: HashMap<String, String>,
-    since: Option<i64>,
-    auth: Option<String>,
     allowlist_ms: u64,
-    /// If nothing (not even a keepalive) is received for this long, reconnect.
-    stale_s: i64,
-    /// Watchdog period (minutes). Uses a wake-up alarm when running as root.
-    watchdog_min: u64,
     cmd: String,
     dry_run: bool,
+    secret: Option<String>,
 }
 
 fn usage() -> ! {
     eprintln!(
-        "usage: undertowd --server URL --forward PKG/CLS --sub TOPIC=PKG [--sub ...]\n\
-         \t[--since UNIX] [--allowlist-ms N] [--stale-s N] [--watchdog-min N]\n\
-         \t[--cmd PATH] [--dry-run]\n\
-         env: UNDERTOW_AUTH='Bearer tk_...' (optional)"
+        "usage: undertowd --forward PKG/CLS [--transport autopush|ntfy] [--server URL]\n\
+         \t[--chan ID,PKG[,VAPID[,new]]]... [--uaid UAID] [--since UNIX] [--stale-s N]\n\
+         \t[--allowlist-ms N] [--ctl-port N] [--cmd PATH] [--dry-run]\n\
+         env: UNDERTOW_SECRET (control socket), UNDERTOW_AUTH (ntfy Authorization)"
     );
     std::process::exit(2)
 }
 
-fn parse_args() -> Config {
-    let mut c = Config {
-        server: String::new(),
-        forward: String::new(),
-        subs: HashMap::new(),
-        since: None,
-        auth: std::env::var("UNDERTOW_AUTH")
-            .ok()
-            .filter(|s| !s.is_empty()),
-        allowlist_ms: 20_000,
-        stale_s: 150,
-        watchdog_min: 15,
-        cmd: "/system/bin/cmd".into(),
-        dry_run: false,
-    };
+static VERBOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn verbose() -> bool {
+    VERBOSE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn log(msg: &str) {
+    eprintln!("[{}] {msg}", sys::unix_now());
+}
+
+fn valid_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn valid_pkg(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 255 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+}
+
+struct Daemon {
+    cfg: Config,
+    chans: Chans,
+    tr: Transport,
+    conn: Option<net::Conn>,
+    last_rx: i64,
+    connected_at: i64,
+    started: i64,
+    retry_at: Option<Instant>,
+    backoff: u64,
+    last_err: String,
+    timer: sys::Timer,
+    netlink: Option<i32>,
+    listener: Option<TcpListener>,
+    can_wakelock: bool,
+}
+
+impl Daemon {
+    fn run_cmd(&self, args: &[&str]) -> bool {
+        if self.cfg.dry_run {
+            println!("CMD {}", args.join(" "));
+            return true;
+        }
+        match Command::new(&self.cfg.cmd).args(args).output() {
+            Ok(o) if o.status.success() => true,
+            Ok(o) => {
+                log(&format!("cmd {:?} failed: {}", args.first(), String::from_utf8_lossy(&o.stderr).trim()));
+                false
+            }
+            Err(e) => {
+                log(&format!("cannot run {}: {e}", self.cfg.cmd));
+                false
+            }
+        }
+    }
+
+    /// Wake Undertow's DaemonReceiver (explicit, foreground, include-stopped).
+    fn broadcast(&self, extras: &[(&str, &str)]) -> bool {
+        let mut args: Vec<&str> =
+            vec!["activity", "broadcast", "--user", "current", "-f", "0x10000020", "-n", &self.cfg.forward];
+        for (k, v) in extras {
+            args.extend_from_slice(&["--es", k, v]);
+        }
+        self.run_cmd(&args)
+    }
+
+    fn wakelock(&self) -> Option<sys::WakeLock> {
+        self.can_wakelock.then(sys::WakeLock::acquire)
+    }
+
+    fn connect(&mut self) {
+        let _wl = self.wakelock();
+        let res = match &mut self.tr {
+            Transport::Ntfy(n) => n.open(&self.chans),
+            Transport::Autopush(a) => a.open(),
+        };
+        match res {
+            Ok(c) => {
+                c.set_streaming();
+                self.conn = Some(c);
+                self.last_rx = sys::boottime_s();
+                self.connected_at = self.last_rx;
+                self.retry_at = None;
+                self.last_err.clear();
+                self.timer.arm_in(self.tr.stale_s());
+                log("connected");
+                self.pump(); // handshake leftovers
+            }
+            Err(e) => {
+                log(&format!("connect failed: {e}; retry in {}s", self.backoff));
+                self.last_err = e;
+                self.schedule_retry();
+            }
+        }
+    }
+
+    fn schedule_retry(&mut self) {
+        self.retry_at = Some(Instant::now() + Duration::from_secs(self.backoff));
+        self.backoff = (self.backoff * 2).min(600);
+    }
+
+    fn disconnect(&mut self, why: &str, retry_now: bool) {
+        if self.conn.take().is_some() {
+            log(&format!("disconnected: {why}"));
+            self.last_err = why.to_string();
+        }
+        // A connection that had been healthy for a while gets a fast retry.
+        if retry_now || sys::boottime_s() - self.connected_at > 60 {
+            self.backoff = 2;
+        }
+        self.schedule_retry();
+        if retry_now {
+            self.retry_at = Some(Instant::now());
+        }
+    }
+
+    /// Process whatever is in the input buffer.
+    fn pump(&mut self) {
+        let Some(c) = self.conn.as_mut() else { return };
+        let mut events = Vec::new();
+        let res = match &mut self.tr {
+            Transport::Ntfy(n) => n.feed(c, &self.chans, &mut events),
+            Transport::Autopush(a) => a.feed(c, &mut self.chans, &mut events),
+        };
+        for ev in events {
+            self.handle(ev);
+        }
+        if let Err(e) = res {
+            self.disconnect(&e, false);
+        }
+    }
+
+    fn handle(&mut self, ev: Event) {
+        match ev {
+            Event::Deliver { chan, id, body, ts } => {
+                let Some(pkg) = self.chans.get(&chan).map(|c| c.pkg.clone()) else { return };
+                let ms = self.cfg.allowlist_ms.to_string();
+                self.run_cmd(&["deviceidle", "tempwhitelist", "-d", &ms, &pkg]);
+                let ok = self.broadcast(&[
+                    ("ev", "msg"),
+                    ("c", &chan),
+                    ("i", &id),
+                    ("b", &B64.encode(&body)),
+                    ("ts", &ts.to_string()),
+                ]);
+                log(&format!("delivered {id} -> {pkg} ({} bytes){}", body.len(), if ok { "" } else { " FAILED" }));
+                if let (true, Transport::Autopush(a), Some(c)) = (ok, &self.tr, self.conn.as_mut())
+                    && let Err(e) = a.ack(c, &chan, &id)
+                {
+                    self.disconnect(&e, true);
+                }
+            }
+            Event::Endpoint { chan, url } => {
+                self.broadcast(&[("ev", "ep"), ("c", &chan), ("u", &url)]);
+            }
+            Event::RegFail { chan, status } => {
+                log(&format!("registration of {chan} failed: {status}"));
+                self.broadcast(&[("ev", "regfail"), ("c", &chan), ("st", &status.to_string())]);
+            }
+            Event::NewUaid(u) => {
+                log("new uaid assigned; re-registering all channels");
+                self.broadcast(&[("ev", "uaid"), ("u", &u)]);
+            }
+        }
+    }
+
+    fn status_json(&self) -> serde_json::Value {
+        let now = sys::boottime_s();
+        let (kind, server, uaid) = match &self.tr {
+            Transport::Ntfy(n) => ("ntfy", n.server.clone(), None),
+            Transport::Autopush(a) => ("autopush", a.server.clone(), a.uaid.clone()),
+        };
+        serde_json::json!({
+            "ok": true,
+            "version": env!("CARGO_PKG_VERSION"),
+            "pid": std::process::id(),
+            "uid": unsafe { libc::getuid() },
+            "transport": kind,
+            "server": server,
+            "uaid": uaid,
+            "connected": self.conn.is_some(),
+            "connected_for_s": if self.conn.is_some() { now - self.connected_at } else { 0 },
+            "last_rx_age_s": now - self.last_rx,
+            "uptime_s": now - self.started,
+            "channels": self.chans.len(),
+            "pending_registrations": self.chans.values().filter(|c| c.needs_reg).count(),
+            "last_error": self.last_err,
+            "wake_alarm": self.timer.wakes_device,
+            "netlink": self.netlink.is_some(),
+            "wakelocks": self.can_wakelock,
+        })
+    }
+
+    /// One request per connection: a single JSON line in, a single line out.
+    fn control(&mut self, mut s: TcpStream) {
+        s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        let mut line = String::new();
+        if BufReader::new((&s).take(16 * 1024)).read_line(&mut line).is_err() {
+            return;
+        }
+        let Ok(req) = serde_json::from_str::<serde_json::Value>(&line) else { return };
+        let given = req["s"].as_str().unwrap_or("");
+        let want = self.cfg.secret.as_deref().unwrap_or("");
+        if want.is_empty() || !ct_eq(given.as_bytes(), want.as_bytes()) {
+            let _ = s.write_all(b"{\"ok\":false,\"error\":\"auth\"}\n");
+            return;
+        }
+        let reply = self.op(&req);
+        let _ = s.write_all(format!("{reply}\n").as_bytes());
+    }
+
+    fn op(&mut self, req: &serde_json::Value) -> serde_json::Value {
+        let id = req["id"].as_str().unwrap_or("");
+        match req["op"].as_str().unwrap_or("") {
+            "status" => self.status_json(),
+            "tick" => {
+                // Watchdog poke from the app's Doze-friendly alarm (shell mode).
+                let stale = sys::boottime_s() - self.last_rx > self.tr.stale_s();
+                if self.conn.is_some() && stale {
+                    self.disconnect("stale (tick)", true);
+                }
+                if self.conn.is_none() {
+                    self.backoff = 2;
+                    self.connect();
+                }
+                self.status_json()
+            }
+            "add" => {
+                let pkg = req["pkg"].as_str().unwrap_or("");
+                if !valid_id(id) || !valid_pkg(pkg) {
+                    return serde_json::json!({"ok": false, "error": "bad id/pkg"});
+                }
+                let vapid = req["vapid"].as_str().filter(|v| !v.is_empty()).map(String::from);
+                let needs_reg = matches!(self.tr, Transport::Autopush(_));
+                let ch = Chan { pkg: pkg.into(), vapid, needs_reg };
+                let existed = self.chans.insert(id.into(), ch.clone()).is_some();
+                match &self.tr {
+                    Transport::Autopush(a) => match self.conn.as_mut() {
+                        Some(c) => {
+                            if let Err(e) = a.register(c, id, &ch) {
+                                self.disconnect(&e, true);
+                            }
+                        }
+                        None => self.retry_at = Some(Instant::now()),
+                    },
+                    // ntfy subscribes per URL: reconnect shortly with the new topic set.
+                    Transport::Ntfy(_) => {
+                        if !existed {
+                            self.reconnect_soon();
+                        }
+                    }
+                }
+                serde_json::json!({"ok": true})
+            }
+            "del" => {
+                if self.chans.remove(id).is_some() {
+                    match &self.tr {
+                        Transport::Autopush(a) => {
+                            if let Some(c) = self.conn.as_mut()
+                                && let Err(e) = a.unregister(c, id)
+                            {
+                                self.disconnect(&e, true);
+                            }
+                        }
+                        Transport::Ntfy(_) => self.reconnect_soon(),
+                    }
+                }
+                serde_json::json!({"ok": true})
+            }
+            "quit" => {
+                log("quit requested");
+                std::process::exit(0);
+            }
+            _ => serde_json::json!({"ok": false, "error": "unknown op"}),
+        }
+    }
+
+    /// Coalesce bursts of add/del (apps often register several tokens at once).
+    fn reconnect_soon(&mut self) {
+        self.conn = None;
+        self.retry_at = Some(Instant::now() + Duration::from_millis(1500));
+        self.backoff = 2;
+    }
+
+    fn on_network_change(&mut self) {
+        if let Some(fd) = self.netlink {
+            sys::drain_fd(fd);
+        }
+        match &self.conn {
+            Some(c) => {
+                if let Some(ip) = c.local_ip
+                    && !sys::local_addr_present(ip)
+                {
+                    self.disconnect("local address went away", false);
+                    self.retry_at = Some(Instant::now() + Duration::from_secs(1));
+                    self.backoff = 2;
+                }
+            }
+            None => {
+                // Network may be back: retry soon (debounced) with a fresh backoff.
+                self.retry_at = Some(Instant::now() + Duration::from_secs(1));
+                self.backoff = 2;
+            }
+        }
+    }
+
+    fn run(&mut self) -> ! {
+        loop {
+            let now = Instant::now();
+            if self.conn.is_none() && !self.chans.is_empty() && self.retry_at.is_some_and(|t| t <= now) {
+                self.connect();
+            }
+            if self.chans.is_empty() {
+                // Nothing registered: hold no connection at all.
+                self.conn = None;
+                self.retry_at = None;
+            }
+            let timeout_ms = match (self.conn.is_none(), self.retry_at) {
+                (true, Some(t)) => t.saturating_duration_since(Instant::now()).as_millis().min(i32::MAX as u128) as i32,
+                _ => -1,
+            };
+            let mut fds: Vec<libc::pollfd> = Vec::with_capacity(4);
+            let mut push = |fd: i32| fds.push(libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+            let conn_fd = self.conn.as_ref().map(|c| c.fd()).unwrap_or(-1);
+            push(conn_fd);
+            push(self.timer.fd);
+            push(self.netlink.unwrap_or(-1));
+            push(self.listener.as_ref().map(|l| l.as_raw_fd()).unwrap_or(-1));
+            let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout_ms) };
+            if n <= 0 {
+                continue; // timeout (retry due) or EINTR
+            }
+            let _wl = self.wakelock();
+            if fds[0].revents != 0 && self.conn.is_some() {
+                let r = self.conn.as_mut().unwrap().fill();
+                match r {
+                    Ok(true) => {
+                        self.last_rx = sys::boottime_s();
+                        self.timer.arm_in(self.tr.stale_s());
+                        self.pump();
+                    }
+                    Ok(false) => self.disconnect("closed by server", false),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => self.disconnect(&format!("read: {e}"), false),
+                }
+            }
+            if fds[1].revents != 0 {
+                self.timer.drain();
+                if self.conn.is_some() && sys::boottime_s() - self.last_rx >= self.tr.stale_s() {
+                    self.disconnect("stale (watchdog)", true);
+                } else if self.conn.is_some() {
+                    self.timer.arm_in(self.tr.stale_s() - (sys::boottime_s() - self.last_rx));
+                }
+            }
+            if fds[2].revents != 0 {
+                self.on_network_change();
+            }
+            if fds[3].revents != 0
+                && let Some(Ok((s, _))) = self.listener.as_ref().map(|l| l.accept())
+            {
+                self.control(s);
+            }
+        }
+    }
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn main() {
+    let mut transport = "autopush".to_string();
+    let mut server: Option<String> = None;
+    let mut forward = String::new();
+    let mut chans = Chans::new();
+    let mut uaid = None;
+    let mut since = None;
+    let mut stale_s = 150i64;
+    let mut allowlist_ms = 20_000u64;
+    let mut cmd = "/system/bin/cmd".to_string();
+    let mut dry_run = false;
+    let mut ctl_port: u16 = 0;
+
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut val = || it.next().unwrap_or_else(|| usage());
         match a.as_str() {
-            "--server" => c.server = val().trim_end_matches('/').to_string(),
-            "--forward" => c.forward = val(),
-            "--sub" => {
+            "--transport" => transport = val(),
+            "--server" => server = Some(val()),
+            "--forward" => forward = val(),
+            "--chan" => {
                 let v = val();
-                let (t, p) = v.split_once('=').unwrap_or_else(|| usage());
-                c.subs.insert(t.to_string(), p.to_string());
+                let mut p = v.split(',');
+                let id = p.next().unwrap_or("").to_string();
+                let pkg = p.next().unwrap_or("").to_string();
+                let vapid = p.next().filter(|s| !s.is_empty()).map(String::from);
+                let needs_reg = p.next() == Some("new");
+                if !valid_id(&id) || !valid_pkg(&pkg) {
+                    eprintln!("bad --chan {v:?}");
+                    std::process::exit(2);
+                }
+                chans.insert(id, Chan { pkg, vapid, needs_reg });
             }
-            "--since" => c.since = val().parse().ok(),
-            "--allowlist-ms" => c.allowlist_ms = val().parse().unwrap_or_else(|_| usage()),
-            "--stale-s" => c.stale_s = val().parse().unwrap_or_else(|_| usage()),
-            "--watchdog-min" => c.watchdog_min = val().parse().unwrap_or_else(|_| usage()),
-            "--cmd" => c.cmd = val(),
-            "--dry-run" => c.dry_run = true,
+            "--uaid" => uaid = Some(val()).filter(|s| !s.is_empty()),
+            "--since" => since = val().parse().ok(),
+            "--stale-s" => stale_s = val().parse().unwrap_or_else(|_| usage()),
+            "--allowlist-ms" => allowlist_ms = val().parse().unwrap_or_else(|_| usage()),
+            "--cmd" => cmd = val(),
+            "--dry-run" => dry_run = true,
+            "--verbose" => VERBOSE.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--ctl-port" => ctl_port = val().parse().unwrap_or_else(|_| usage()),
             _ => usage(),
         }
     }
-    if c.server.is_empty() || c.forward.is_empty() || c.subs.is_empty() {
+    if forward.is_empty() {
         usage();
     }
-    for t in c.subs.keys() {
-        if t.is_empty()
-            || !t
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
-            eprintln!("invalid topic {t:?}");
-            std::process::exit(2);
-        }
-    }
-    c
-}
-
-fn log(msg: &str) {
-    eprintln!("[{}] {msg}", power::unix_now());
-}
-
-/// Run `cmd <args>` (or print it in dry-run mode). Never goes through a shell.
-fn run_cmd(cfg: &Config, args: &[&str]) {
-    if cfg.dry_run {
-        println!("CMD {}", args.join(" "));
-        return;
-    }
-    match Command::new(&cfg.cmd).args(args).output() {
-        Ok(o) if !o.status.success() => log(&format!(
-            "cmd {:?} failed: {}",
-            args.first(),
-            String::from_utf8_lossy(&o.stderr).trim()
+    let tr = match transport.as_str() {
+        "autopush" => Transport::Autopush(Autopush::new(server.unwrap_or_else(|| AUTOPUSH_DEFAULT.into()), uaid)),
+        "ntfy" => Transport::Ntfy(Ntfy::new(
+            server.unwrap_or_else(|| "https://ntfy.sh".into()).trim_end_matches('/').to_string(),
+            std::env::var("UNDERTOW_AUTH").ok().filter(|s| !s.is_empty()),
+            since,
+            stale_s,
         )),
-        Err(e) => log(&format!("cannot run {}: {e}", cfg.cmd)),
-        _ => {}
-    }
-}
-
-fn forward_pkg(cfg: &Config) -> &str {
-    cfg.forward.split('/').next().unwrap_or("")
-}
-
-fn broadcast(cfg: &Config, extras: &[(&str, &str)]) {
-    // 0x10000020 = FLAG_RECEIVER_FOREGROUND | FLAG_INCLUDE_STOPPED_PACKAGES
-    let mut args: Vec<&str> = vec![
-        "activity",
-        "broadcast",
-        "--user",
-        "current",
-        "-f",
-        "0x10000020",
-        "-n",
-        &cfg.forward,
-    ];
-    for (k, v) in extras {
-        args.extend_from_slice(&["--es", k, v]);
-    }
-    run_cmd(cfg, &args);
-}
-
-fn allowlist(cfg: &Config, pkg: &str) {
-    let ms = cfg.allowlist_ms.to_string();
-    run_cmd(cfg, &["deviceidle", "tempwhitelist", "-d", &ms, pkg]);
-}
-
-struct State {
-    since: Option<i64>,
-    seen: VecDeque<String>,
-    connected_reported: Option<bool>,
-}
-
-impl State {
-    fn report(&mut self, cfg: &Config, up: bool, err: &str) {
-        if self.connected_reported == Some(up) {
-            return;
-        }
-        self.connected_reported = Some(up);
-        // Status updates are rare (state changes only), so waking the app is fine.
-        broadcast(cfg, &[("ev", if up { "up" } else { "down" }), ("err", err)]);
-    }
-}
-
-fn handle_line(cfg: &Config, st: &mut State, line: &str) {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-        return;
+        _ => usage(),
     };
-    let ev = v["event"].as_str().unwrap_or("");
-    if ev != "message" {
-        return; // open / keepalive / poll_request: liveness already recorded
+    let secret = std::env::var("UNDERTOW_SECRET").ok().filter(|s| s.len() >= 16);
+    // Keep secrets out of any child process environment.
+    unsafe {
+        std::env::remove_var("UNDERTOW_SECRET");
+        std::env::remove_var("UNDERTOW_AUTH");
     }
-    let (Some(id), Some(topic)) = (v["id"].as_str(), v["topic"].as_str()) else {
-        return;
-    };
-    let time = v["time"].as_i64().unwrap_or(0);
-    if st.seen.iter().any(|s| s == id) {
-        return;
-    }
-    st.seen.push_back(id.to_string());
-    if st.seen.len() > 128 {
-        st.seen.pop_front();
-    }
-    st.since = Some(st.since.unwrap_or(0).max(time));
-    let Some(pkg) = cfg.subs.get(topic) else {
-        return;
-    };
 
-    let msg = v["message"].as_str().unwrap_or("");
-    let body_b64 = if v["encoding"].as_str() == Some("base64") {
-        msg.to_string()
-    } else {
-        B64.encode(msg.as_bytes())
+    // Preferred port range first (the app can find us without any broadcast),
+    // then any free port.
+    let listener = (0..8u16)
+        .filter(|_| ctl_port != 0)
+        .find_map(|i| TcpListener::bind(("127.0.0.1", ctl_port.saturating_add(i))).ok())
+        .or_else(|| TcpListener::bind("127.0.0.1:0").ok());
+    if let Some(l) = &listener {
+        l.set_nonblocking(true).ok();
+    }
+    let can_wakelock = {
+        let w = sys::WakeLock::acquire();
+        let ok = std::fs::metadata("/sys/power/wake_lock").is_ok()
+            && std::fs::OpenOptions::new().write(true).open("/sys/power/wake_lock").is_ok();
+        drop(w);
+        ok
     };
-    if body_b64.is_empty() {
-        return;
-    }
-    let _wl = power::WakeLock::acquire();
-    allowlist(cfg, pkg);
-    allowlist(cfg, forward_pkg(cfg));
-    let ts = time.to_string();
-    broadcast(
-        cfg,
-        &[
-            ("ev", "msg"),
-            ("t", topic),
-            ("i", id),
-            ("b", &body_b64),
-            ("ts", &ts),
-        ],
-    );
-    log(&format!("delivered {id} -> {pkg}"));
-}
-
-fn session(
-    cfg: &Config,
-    st: &mut State,
-    last_rx: &Arc<AtomicI64>,
-    conn: &http::Killer,
-) -> Result<(), String> {
-    let mut topics: Vec<&str> = cfg.subs.keys().map(String::as_str).collect();
-    topics.sort();
-    let mut path = format!("/{}/json", topics.join(","));
-    if let Some(s) = st.since {
-        path.push_str(&format!("?since={s}"));
-    }
-    let url = format!("{}{}", cfg.server, path);
-    let mut reader = http::get_stream(&url, cfg.auth.as_deref(), cfg.stale_s as u64, conn)?;
-    last_rx.store(power::boottime_s(), Ordering::Relaxed);
-    st.report(cfg, true, "");
-    log("connected");
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("read: {e}"))?;
-        if n == 0 {
-            return Err("server closed stream".into());
-        }
-        last_rx.store(power::boottime_s(), Ordering::Relaxed);
-        handle_line(cfg, st, line.trim());
-    }
-}
-
-fn main() {
-    let cfg = parse_args();
+    let now = sys::boottime_s();
+    let mut d = Daemon {
+        cfg: Config { forward, allowlist_ms, cmd, dry_run, secret },
+        chans,
+        tr,
+        conn: None,
+        last_rx: now,
+        connected_at: 0,
+        started: now,
+        retry_at: Some(Instant::now()),
+        backoff: 2,
+        last_err: String::new(),
+        timer: sys::Timer::new(),
+        netlink: sys::netlink_socket(),
+        listener,
+        can_wakelock,
+    };
+    let port = d.listener.as_ref().and_then(|l| l.local_addr().ok()).map(|a| a.port()).unwrap_or(0);
     log(&format!(
-        "undertowd {} starting, {} topic(s)",
+        "undertowd {} uid={} transport={} channels={} ctl_port={port} wake_alarm={} netlink={} wakelocks={}",
         env!("CARGO_PKG_VERSION"),
-        cfg.subs.len()
+        unsafe { libc::getuid() },
+        transport,
+        d.chans.len(),
+        d.timer.wakes_device,
+        d.netlink.is_some(),
+        d.can_wakelock
     ));
-    let last_rx = Arc::new(AtomicI64::new(power::boottime_s()));
-    let killer = http::Killer::default();
-
-    // Watchdog: catches connections that died while the CPU was suspended
-    // (socket read timeouts use a clock that stops during suspend).
-    {
-        let (last_rx, killer, stale, period) = (
-            last_rx.clone(),
-            killer.clone(),
-            cfg.stale_s,
-            cfg.watchdog_min.max(1) * 60,
-        );
-        std::thread::spawn(move || {
-            let timer = power::Timer::new(period);
-            loop {
-                timer.wait();
-                if power::boottime_s() - last_rx.load(Ordering::Relaxed) > stale {
-                    log("watchdog: stream stale, reconnecting");
-                    killer.kill();
-                }
-            }
-        });
-    }
-
-    let mut st = State {
-        since: cfg.since,
-        seen: VecDeque::new(),
-        connected_reported: None,
-    };
-    let mut backoff = 5u64;
-    loop {
-        let started = power::boottime_s();
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            session(&cfg, &mut st, &last_rx, &killer)
-        }));
-        let err = match res {
-            Ok(Err(e)) => e,
-            Ok(Ok(())) => "closed".into(),
-            Err(_) => "panic".into(),
-        };
-        log(&format!("disconnected: {err}"));
-        if power::boottime_s() - started > 60 {
-            backoff = 5; // the connection had been healthy; retry quickly
-        } else {
-            st.report(&cfg, false, &err);
-        }
-        std::thread::sleep(Duration::from_secs(backoff));
-        backoff = (backoff * 2).min(300);
-    }
+    // Tell the app where to reach us (one wake-up per daemon start).
+    d.broadcast(&[("ev", "ctl"), ("port", &port.to_string()), ("pid", &std::process::id().to_string())]);
+    d.run()
 }

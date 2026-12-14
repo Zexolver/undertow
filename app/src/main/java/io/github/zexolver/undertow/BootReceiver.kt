@@ -13,13 +13,19 @@ import android.content.Intent
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
         val st = Store.get(ctx)
-        if (!st.ready) return
+        if (!st.ready || st.regs().isEmpty()) return
+        val app = ctx.applicationContext
         when (intent.action) {
-            Intent.ACTION_MY_PACKAGE_REPLACED -> Daemon.applyAsync(ctx, goAsync())
-            Intent.ACTION_BOOT_COMPLETED -> when (st.mode) {
-                Mode.ROOT -> Daemon.ensureThisBoot(ctx, goAsync())
-                Mode.SHIZUKU -> if (ShizukuShell.granted()) Daemon.ensureThisBoot(ctx, goAsync())
-                Mode.NONE -> Unit
+            Intent.ACTION_MY_PACKAGE_REPLACED -> Daemon.async(goAsync()) { Daemon.applyNow(app) }
+            Intent.ACTION_BOOT_COMPLETED -> {
+                st.ctlPort = 0 // stale after reboot
+                when (st.mode) {
+                    Mode.ROOT -> Daemon.ensureRunning(ctx, goAsync())
+                    Mode.SHIZUKU -> if (ShizukuShell.granted()) Daemon.ensureRunning(ctx, goAsync())
+                    Mode.NONE -> Unit
+                }
+                // Covers the case where the Shizuku server comes up much later.
+                Daemon.scheduleTick(app)
             }
         }
     }

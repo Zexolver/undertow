@@ -17,8 +17,8 @@ android {
         applicationId = "io.github.zexolver.undertow"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
     }
 
     signingConfigs {
@@ -60,3 +60,10 @@ dependencies {
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
 }
+
+// Always package a daemon built from the current sources (cargo is incremental).
+val buildDaemon by tasks.registering(Exec::class) {
+    workingDir = rootProject.projectDir
+    commandLine("sh", "build-daemon.sh")
+}
+tasks.named("preBuild") { dependsOn(buildDaemon) }

@@ -13,7 +13,7 @@ class App : Application() {
         // (e.g. after boot via autostart). Use that moment to start the daemon.
         Shizuku.addBinderReceivedListenerSticky {
             val st = Store.get(this)
-            if (st.mode == Mode.SHIZUKU && ShizukuShell.granted()) Daemon.ensureThisBoot(this)
+            if (st.mode == Mode.SHIZUKU && ShizukuShell.granted()) Daemon.ensureRunning(this)
         }
     }
 }

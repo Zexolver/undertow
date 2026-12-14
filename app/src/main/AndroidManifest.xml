@@ -2,7 +2,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- No INTERNET: the network connection lives in the privileged daemon. -->
+    <!-- Only for the loopback control socket to undertowd (127.0.0.1); the push
+         connection itself lives in the privileged daemon. -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- Needed to see which UnifiedPush apps are installed (labels in the list). -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
@@ -59,6 +61,9 @@
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
+
+        <!-- Watchdog alarm (inexact, Doze-friendly). -->
+        <receiver android:name=".TickReceiver" android:exported="false" />
 
         <!-- Generic Shizuku binder hand-off: any compatible server uses this. -->
         <provider
