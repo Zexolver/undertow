@@ -20,10 +20,10 @@ connection with system privileges. Undertow does the same job with libre parts:
 
 ```
  push service ──one TLS connection, all apps──▶ undertowd   (shell uid via Shizuku, or root)
-                                                 │  cmd deviceidle tempwhitelist <app>
+                                                 │  cmd deviceidle tempwhitelist <app>, Undertow
                                                  │  cmd activity broadcast → Undertow
                                                  ▼
-                           Undertow receiver (wakes for ~ms) ──UnifiedPush MESSAGE──▶ app
+          Undertow (≈5 s, silent foreground) ──binds RAISE_TO_FOREGROUND, MESSAGE──▶ app
 ```
 
 * **`undertowd`** is a small Rust daemon (about 1 MB, about 4.5 MB RSS on the
@@ -42,10 +42,17 @@ connection with system privileges. Undertow does the same job with libre parts:
     the device, re-armed on every packet so it only fires after real silence.
     It then probes the link (WebSocket ping) instead of blindly reconnecting;
   * a secret-authenticated loopback control socket for the app.
-* When a push arrives, the daemon temp-allowlists the target app (as Play
-  Services does for high-priority FCM). It then sends one explicit broadcast to
-  Undertow, which hands the still-encrypted payload to the app as a UnifiedPush
-  `MESSAGE`.
+* When a push arrives, the daemon temp-allowlists the target app and Undertow
+  (as Play Services does for high-priority FCM). It then sends one explicit
+  broadcast to Undertow, which hands the still-encrypted payload to the app as
+  a UnifiedPush `MESSAGE`.
+* As the UnifiedPush spec (AND_3) asks, Undertow **raises the app to the
+  foreground** while delivering. It runs a short foreground service, binds the
+  app's connector `RAISE_TO_FOREGROUND` service and keeps that binding for 5 s
+  after the last message, as gCompat-UP does. In that window the app has
+  network even in Doze and may start its own foreground service. Apps such as
+  Fluxer need this to fetch avatars and images for their notifications.
+  The service's notification is deferred, so it is never shown for a 5 s run.
 * **Wake only on push** (per app, optional) background-restricts an app
   (`RUN_ANY_IN_BACKGROUND ignore` + the *restricted* standby bucket). Its own
   polling and syncing stop, and it is woken only by its push messages.
@@ -92,6 +99,9 @@ UnifiedPush example app:
 * real RFC 8291 WebPush messages delivered with Undertow **force-stopped**;
 * delivery in **deep Doze** with the target app force-stopped and
   background-restricted ("Wake only on push"), in both shell and root mode;
+* raise to foreground: the app's uid sits in `FOREGROUND_SERVICE` state for
+  about 5 s after each push, also in deep Doze with "Wake only on push" on, and
+  no Undertow notification is ever posted;
 * reconnect within about 2 s of the network coming back, triggered by
   netlink;
 * daemon auto-start when the Shizuku server comes up while Undertow is not

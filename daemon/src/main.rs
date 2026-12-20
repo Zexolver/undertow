@@ -89,9 +89,25 @@ struct Daemon {
     netlink: Option<i32>,
     listener: Option<TcpListener>,
     can_wakelock: bool,
+    /// Package -> when its temp allowlist entry expires (Instant).
+    allowlisted: std::collections::HashMap<String, Instant>,
 }
 
 impl Daemon {
+    /// `cmd deviceidle tempwhitelist` takes one package per call. Skip the
+    /// call while the previous entry still has at least half its time left.
+    fn allowlist(&mut self, pkg: &str) {
+        let dur = Duration::from_millis(self.cfg.allowlist_ms);
+        let now = Instant::now();
+        if self.allowlisted.get(pkg).is_some_and(|&exp| exp > now + dur / 2) {
+            return;
+        }
+        let ms = self.cfg.allowlist_ms.to_string();
+        if self.run_cmd(&["deviceidle", "tempwhitelist", "-d", &ms, pkg]) {
+            self.allowlisted.insert(pkg.to_string(), now + dur);
+        }
+    }
+
     fn run_cmd(&self, args: &[&str]) -> bool {
         if self.cfg.dry_run {
             println!("CMD {}", args.join(" "));
@@ -191,11 +207,11 @@ impl Daemon {
         match ev {
             Event::Deliver { chan, id, body, ts } => {
                 let Some(pkg) = self.chans.get(&chan).map(|c| c.pkg.clone()) else { return };
-                let ms = self.cfg.allowlist_ms.to_string();
-                // Allowlist the target and Undertow itself in one call: Undertow
-                // needs it to go foreground and raise the target (RaiseService).
-                let me = self.cfg.forward.split('/').next().unwrap_or_default();
-                self.run_cmd(&["deviceidle", "tempwhitelist", "-d", &ms, &pkg, me]);
+                // Undertow needs the allowlist too: it goes foreground for a
+                // moment to raise the target app (RaiseService).
+                let me = self.cfg.forward.split('/').next().unwrap_or_default().to_string();
+                self.allowlist(&me);
+                self.allowlist(&pkg);
                 let ok = self.broadcast(&[
                     ("ev", "msg"),
                     ("c", &chan),
@@ -584,6 +600,7 @@ fn main() {
         netlink: sys::netlink_socket(),
         listener,
         can_wakelock,
+        allowlisted: std::collections::HashMap::new(),
     };
     let port = d.listener.as_ref().and_then(|l| l.local_addr().ok()).map(|a| a.port()).unwrap_or(0);
     log(&format!(
