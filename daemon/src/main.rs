@@ -192,7 +192,10 @@ impl Daemon {
             Event::Deliver { chan, id, body, ts } => {
                 let Some(pkg) = self.chans.get(&chan).map(|c| c.pkg.clone()) else { return };
                 let ms = self.cfg.allowlist_ms.to_string();
-                self.run_cmd(&["deviceidle", "tempwhitelist", "-d", &ms, &pkg]);
+                // Allowlist the target and Undertow itself in one call: Undertow
+                // needs it to go foreground and raise the target (RaiseService).
+                let me = self.cfg.forward.split('/').next().unwrap_or_default();
+                self.run_cmd(&["deviceidle", "tempwhitelist", "-d", &ms, &pkg, me]);
                 let ok = self.broadcast(&[
                     ("ev", "msg"),
                     ("c", &chan),

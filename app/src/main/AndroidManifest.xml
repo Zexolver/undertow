@@ -6,6 +6,10 @@
          connection itself lives in the privileged daemon. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- A few seconds of foreground per push, to raise the target app to the
+         foreground as the UnifiedPush spec asks (see RaiseService). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+
     <!-- Needed to see which UnifiedPush apps are installed (labels in the list). -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
@@ -54,6 +58,11 @@
         <!-- Events from undertowd. DUMP is held only by shell, root and system. -->
         <receiver android:name=".DaemonReceiver" android:exported="true"
             android:permission="android.permission.DUMP" />
+
+        <!-- Raises the target app to the foreground for each push (UnifiedPush AND_3). -->
+        <service android:name=".RaiseService" android:exported="false"
+            android:foregroundServiceType="shortService"
+            tools:targetApi="34" />
 
         <receiver android:name=".BootReceiver" android:exported="false">
             <intent-filter>

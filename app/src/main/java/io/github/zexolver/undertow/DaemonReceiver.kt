@@ -22,7 +22,7 @@ class DaemonReceiver : BroadcastReceiver() {
                 if (body.isEmpty() || body.size > 4096) return
                 // No "id" extra: autopush message versions exceed the spec's
                 // 100-byte limit, and acks are handled daemon-side anyway.
-                Up.send(ctx, reg.pkg, Up.MESSAGE, reg.token) { putExtra("bytesMessage", body) }
+                RaiseService.deliver(ctx, reg.pkg, reg.token, body)
                 st.update({ it.id == id }) { it.count++ }
                 if (st.transport == Transport.NTFY) intent.getStringExtra("i")?.let { st.sinceId = it }
             }
